@@ -22,7 +22,7 @@ local function tracks(first, last)
 end
 resolve_stream_url = function() return "fixture" end
 api_wave_feedback = function() end
-api_liked_tracks = function() return tracks(1,63) end
+api_liked_tracks = function() return {tracks = tracks(1,63)} end
 local function call(op, args) return music({op=op, args=args}).value end
 
 local album = parse_album_item({id=1,title="Album",artists={{name="Artist"}}})

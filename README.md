@@ -1,6 +1,6 @@
 # Яндекс Музыка
 
-**Официальный плагин [YaJarvis](https://github.com/newfpv/YaJarvis)** · Lua · v1.1.5
+**Официальный плагин [YaJarvis](https://github.com/newfpv/YaJarvis)** · Lua · v1.1.6
 
 Поиск треков, «Моя волна» как в приложении, «Мне нравится» и плейлисты — прямо на колонке.
 

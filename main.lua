@@ -186,11 +186,16 @@ local function parse_track(v)
   local version = trim(inner.version)
   local title = version ~= "" and (base_title .. " (" .. version .. ")") or base_title
   local authors = {}
-  if type(inner.artists) == "table" then
-    for _, a in ipairs(inner.artists) do
+  local artists_list = {}
+  local raw_artists = inner.artists or inner.Artists
+  if type(raw_artists) == "table" then
+    for _, a in ipairs(raw_artists) do
       if type(a) == "table" then
-        local an = trim(a.name)
-        if an ~= "" then authors[#authors + 1] = an end
+        local name = trim(a.name or a.Name)
+        if name ~= "" then
+          authors[#authors + 1] = name
+          artists_list[#artists_list + 1] = { ID = value_id_str(a.id or a.ID), Name = name }
+        end
       end
     end
   end
@@ -212,6 +217,7 @@ local function parse_track(v)
     AlbumID = album_id,
     Title = title,
     Author = author,
+    Artists = arr(artists_list),
     Album = album,
     Art = art,
     Url = url,
@@ -224,6 +230,7 @@ local function empty_track()
     ID = "",
     Title = "",
     Author = "",
+    Artists = (jarvis and jarvis.json) and arr({}) or {},
     Album = "",
     Art = "",
     Url = "",
@@ -259,6 +266,7 @@ local state = {
   prev_stack = {},
   history = {},
   liked_ids = {},
+  blocked = { tracks = {}, artists = {} },
   radio = true,
   is_repeat = false,
   repeat_all = false,
@@ -378,6 +386,152 @@ local function save_accounts()
   if not jarvis.store then return end
   pcall(jarvis.store.set, "accounts", arr(state.accounts))
   pcall(jarvis.store.set, "active_account_id", state.default_account_id)
+end
+
+local function blocked_store_key()
+  local acc_id = trim(state.playback_account_id)
+  if acc_id == "" then acc_id = trim(state.default_account_id) end
+  if acc_id == "" then acc_id = "default" end
+  return "dont_recommend_" .. acc_id
+end
+
+local function load_blocked()
+  state.blocked = { tracks = {}, artists = {} }
+  if not jarvis.store then return end
+  local ok, saved = pcall(jarvis.store.get, blocked_store_key())
+  if ok and type(saved) == "table" then
+    if type(saved.tracks) == "table" then state.blocked.tracks = saved.tracks end
+    if type(saved.artists) == "table" then state.blocked.artists = saved.artists end
+  end
+end
+
+local function save_blocked()
+  local data
+  if #state.blocked.tracks > 0 or #state.blocked.artists > 0 then
+    data = { tracks = arr(state.blocked.tracks), artists = arr(state.blocked.artists) }
+  end
+  local ok = pcall(jarvis.store.set, blocked_store_key(), data)
+  if not ok then
+    load_blocked()
+    error("Не удалось сохранить исключения на колонке. Проверьте свободное место.")
+  end
+end
+
+local function is_blocked_track(tr)
+  if type(tr) ~= "table" then return false end
+  local tid = trim(tr.ID)
+  local tnorm = norm(tr.Title)
+  for _, bt in ipairs(state.blocked.tracks) do
+    if type(bt) == "table" then
+      local bid = trim(bt.id)
+      if bid ~= "" and tid ~= "" and bid == tid then return true end
+      if bid == "" and trim(bt.norm_title) ~= "" and bt.norm_title == tnorm then return true end
+    end
+  end
+  local artists = type(tr.Artists) == "table" and tr.Artists or {}
+  local author_norm = norm(tr.Author)
+  for _, ba in ipairs(state.blocked.artists) do
+    if type(ba) == "table" then
+      local bid = trim(ba.id)
+      local bnorm = trim(ba.norm)
+      if #artists > 0 then
+        for _, a in ipairs(artists) do
+          if type(a) == "table" then
+            local aid = trim(a.ID or a.id)
+            local anorm = norm(a.Name or a.name)
+            if (bid ~= "" and aid ~= "" and bid == aid) or ((bid == "" or aid == "") and bnorm ~= "" and bnorm == anorm) then
+              return true
+            end
+          end
+        end
+      elseif bnorm ~= "" and author_norm ~= "" and author_norm == bnorm then
+        return true
+      end
+    end
+  end
+  return false
+end
+
+local function filter_unblocked(list)
+  local out = {}
+  for _, t in ipairs(list) do
+    if not is_blocked_track(t) then
+      out[#out + 1] = t
+    end
+  end
+  return out
+end
+
+local function purge_blocked_from_related()
+  state.related = filter_unblocked(state.related)
+end
+
+local function add_blocked_track(id, title, author)
+  local tid = trim(id)
+  local tnorm = norm(title)
+  if tid == "" and tnorm == "" then return end
+  for _, bt in ipairs(state.blocked.tracks) do
+    if (tid ~= "" and bt.id == tid) or (tid == "" and bt.norm_title == tnorm) then
+      return
+    end
+  end
+  table.insert(state.blocked.tracks, 1, {
+    id = tid,
+    title = trim(title),
+    author = trim(author),
+    norm_title = tnorm,
+  })
+  save_blocked()
+end
+
+local function add_blocked_artists(artists)
+  if type(artists) ~= "table" or #artists == 0 then return end
+  local changed = false
+  for _, a in ipairs(artists) do
+    if type(a) == "table" then
+      local aid = trim(a.ID or a.id)
+      local aname = trim(a.Name or a.name)
+      local anorm = norm(aname)
+      if aid ~= "" or anorm ~= "" then
+        local found = nil
+        for _, ba in ipairs(state.blocked.artists) do
+          if (aid ~= "" and ba.id == aid) or ((aid == "" or trim(ba.id) == "") and anorm ~= "" and ba.norm == anorm) then
+            found = ba
+            break
+          end
+        end
+        if found then
+          if trim(found.id) == "" and aid ~= "" then
+            found.id = aid
+            changed = true
+          end
+        else
+          table.insert(state.blocked.artists, 1, {
+            id = aid,
+            name = aname ~= "" and aname or aid,
+            norm = anorm,
+          })
+          changed = true
+        end
+      end
+    end
+  end
+  if changed then save_blocked() end
+end
+
+local function find_blocked_item(kind, id, name)
+  local list = kind == "artist" and state.blocked.artists or state.blocked.tracks
+  local target = norm(name)
+  local match
+  for index, item in ipairs(list) do
+    local label = kind == "artist" and item.norm or item.norm_title
+    if (id ~= "" and trim(item.id) == id) or (id == "" and target ~= "" and label == target) then
+      if match then error("Несколько совпадений. Выберите нужное в плеере.") end
+      match = index
+    end
+  end
+  if not match then error("Такого исключения нет в этом аккаунте.") end
+  return list, match
 end
 
 local function reset_account_caches()
@@ -502,6 +656,7 @@ local function upsert_account(token_raw, opts)
     if state.phase == "idle" or state.playback_account_id == "" then
       state.playback_account_id = acc.id
       reset_account_caches()
+      load_blocked()
     end
     cfg.token = acc.token
     cfg.account = nil
@@ -516,6 +671,7 @@ local function activate_playback_account(acc)
   if state.playback_account_id ~= acc.id then
     state.playback_account_id = acc.id
     reset_account_caches()
+    load_blocked()
   end
   cfg.token = acc.token
   return acc
@@ -756,6 +912,7 @@ local function load_history()
           ID = trim(t.ID),
           Title = trim(t.Title),
           Author = trim(t.Author),
+          Artists = arr(type(t.Artists) == "table" and t.Artists or {}),
           Album = trim(t.Album),
           Art = trim(t.Art),
           Url = trim(t.Url),
@@ -780,6 +937,7 @@ local function record_history(track)
     ID = trim(track.ID),
     Title = trim(track.Title),
     Author = trim(track.Author),
+    Artists = arr(type(track.Artists) == "table" and track.Artists or {}),
     Album = trim(track.Album),
     Art = trim(track.Art),
     Url = trim(track.Url),
@@ -808,6 +966,7 @@ local function apply_settings(s)
       state.default_account_id = existing.id
       if state.playback_account_id == "" then
         state.playback_account_id = existing.id
+        load_blocked()
       end
       cfg.token = existing.token
       save_accounts()
@@ -910,6 +1069,7 @@ local function build_snapshot()
     can_like = true,
     liked_ids = arr(liked_list),
     history = arr(hist),
+    blocked = { artists = arr(state.blocked.artists), tracks = arr(state.blocked.tracks) },
     error = state.error,
     account_id = active_acc and active_acc.id or "",
     account_name = active_acc and account_display_label(active_acc) or "",
@@ -1010,7 +1170,10 @@ local function account_status(acc_override, force)
       target.voiceprint_id = trim(acc.voiceprint_id)
     end
     if state.default_account_id == acc.id then state.default_account_id = target.id end
-    if state.playback_account_id == acc.id then state.playback_account_id = target.id end
+    if state.playback_account_id == acc.id then
+      state.playback_account_id = target.id
+      load_blocked()
+    end
     for i, item in ipairs(state.accounts) do
       if item.id == acc.id then
         table.remove(state.accounts, i)
@@ -1478,9 +1641,58 @@ local function api_dislike_track(track_id, played_s)
     { ["Content-Type"] = "application/x-www-form-urlencoded" }
   )
   state.liked_ids[track_id] = nil
-  if state.wave_mode then
+  if state.wave_mode and track_id == state.track.ID then
     api_wave_feedback(state.wave_batch_id, "dislike", track_id, math.floor(played_s or 0))
   end
+end
+
+local function api_dislike_track_remove(track_id)
+  local acc = account_status()
+  local form = "track-ids=" .. jarvis.urlencode(track_id)
+  api_request(
+    "POST",
+    "/users/" .. tostring(acc.uid) .. "/dislikes/tracks/remove",
+    form,
+    { ["Content-Type"] = "application/x-www-form-urlencoded" }
+  )
+end
+
+local function api_dislike_artists(artist_ids, remove)
+  if type(artist_ids) ~= "table" or #artist_ids == 0 then return end
+  local acc = account_status()
+  local op = remove and "remove" or "add-multiple"
+  local joined = table.concat(artist_ids, ",")
+  local form = "artist-ids=" .. jarvis.urlencode(joined)
+  api_request(
+    "POST",
+    "/users/" .. tostring(acc.uid) .. "/dislikes/artists/" .. op,
+    form,
+    { ["Content-Type"] = "application/x-www-form-urlencoded" }
+  )
+end
+
+local function api_search_artist(query)
+  local q = trim(query)
+  local qn = norm(q)
+  if qn == "" then return nil end
+  local path = "/search?type=artist&text=" .. jarvis.urlencode(q) .. "&page=0&nocorrect=false"
+  local r = api_request("GET", path)
+  local list = r.artists and r.artists.results or {}
+  local exact
+  if type(list) == "table" then
+    for i = 1, #list do
+      local item = list[i]
+      if type(item) == "table" then
+        local aid = value_id_str(item.id)
+        local aname = trim(item.name)
+        if aid ~= "" and aname ~= "" and norm(aname) == qn then
+          if exact and exact.ID ~= aid then return nil end
+          exact = { ID = aid, Name = aname }
+        end
+      end
+    end
+  end
+  return exact
 end
 
 local function api_playlists()
@@ -1781,7 +1993,7 @@ local function start_track(track, start_sec)
     if #state.related == 0 then
       state.similar_seen = { [track.ID] = true }
       for _, t in ipairs(api_similar(track.ID)) do
-        if not state.similar_seen[t.ID] then
+        if not state.similar_seen[t.ID] and not is_blocked_track(t) then
           state.similar_seen[t.ID] = true
           state.related[#state.related + 1] = t
           if #state.related >= 50 then break end
@@ -1876,8 +2088,10 @@ local function advance_next(skip_feedback)
   end
   if state.playlist then halt(false) return nil end
   if (state.radio or state.wave_mode) and #state.related > 0 then
-    local nxt = table.remove(state.related, 1)
-    return start_track(nxt, 0)
+    while #state.related > 0 do
+      local nxt = table.remove(state.related, 1)
+      if not is_blocked_track(nxt) then return start_track(nxt, 0) end
+    end
   end
   if (state.radio or state.wave_mode) and state.track.ID ~= "" then
     local prev_id = state.track.ID
@@ -1885,7 +2099,7 @@ local function advance_next(skip_feedback)
     if bid ~= "" then state.wave_batch_id = bid end
     local filtered = {}
     for _, t in ipairs(list) do
-      if t.ID ~= prev_id then filtered[#filtered + 1] = t end
+      if t.ID ~= prev_id and not is_blocked_track(t) then filtered[#filtered + 1] = t end
     end
     if #filtered > 0 then
       local head = table.remove(filtered, 1)
@@ -1972,8 +2186,20 @@ local function start_wave()
   local bid, tracks = api_wave_start()
   state.is_repeat = false
   state.repeat_all = false
-  local list_copy = {}
-  for _, t in ipairs(tracks) do list_copy[#list_copy + 1] = t end
+  local list_copy = filter_unblocked(tracks)
+  if #list_copy == 0 and #tracks > 0 then
+    local ok_more, bid2, more = pcall(api_wave_tracks, tracks[#tracks].ID)
+    if ok_more and type(more) == "table" then
+      local filtered_more = filter_unblocked(more)
+      if #filtered_more > 0 then
+        bid = bid2 ~= "" and bid2 or bid
+        list_copy = filtered_more
+      end
+    end
+  end
+  if #list_copy == 0 then
+    error("В этой подборке все треки исключены из рекомендаций")
+  end
   return begin_batch(list_copy, true, bid, false)
 end
 
@@ -2146,7 +2372,7 @@ local function fill_wave()
   if ok and type(r) == "table" then
     for _, tr in ipairs(parse_tracks_array(r.sequence)) do
       if #state.related + #state.queue >= 50 then break end
-      if not seen[tr.ID] then
+      if not seen[tr.ID] and not is_blocked_track(tr) then
         seen[tr.ID] = true
         state.wave_batches[tr.ID] = trim(r.batchId)
         state.related[#state.related + 1] = tr
@@ -2169,7 +2395,7 @@ local function fill_similar()
   seen[state.track.ID] = true
   for _, tr in ipairs(state.queue) do seen[tr.ID] = true end
   for _, tr in ipairs(api_similar(seed.ID)) do
-    if not seen[tr.ID] then
+    if not seen[tr.ID] and not is_blocked_track(tr) then
       seen[tr.ID] = true
       state.related[#state.related + 1] = tr
       if #state.related + #state.queue >= 50 then break end
@@ -2354,6 +2580,7 @@ end
 
 function init()
   load_accounts()
+  load_blocked()
   apply_settings(jarvis.settings)
   load_history()
   jarvis.timers.every(500, on_tick)
@@ -2391,6 +2618,21 @@ local function attach_account_meta(res, acc)
     end
   end
   return res
+end
+
+-- Команда из панели может прийти уже после смены трека или аккаунта.
+local function check_recommendation_target(args)
+  if args.kind ~= "artist" and args.kind ~= "track" then error("Выберите трек или исполнителя") end
+  local acc = current_playback_account()
+  if not acc then error("Подключите аккаунт Яндекс Музыки") end
+  if trim(args.account) ~= "" and args.account ~= acc.id then error("Аккаунт уже сменился") end
+end
+
+local function skip_excluded()
+  state.is_repeat = false
+  local ok, next_track = pcall(advance_next, false)
+  if ok then return next_track end
+  halt(false)
 end
 
 function music(req)
@@ -2476,6 +2718,7 @@ function music(req)
     if not acc then error("Аккаунт не найден") end
     local was_playing = (state.playback_account_id == acc.id)
     table.remove(state.accounts, idx)
+    if jarvis.store then jarvis.store.set("dont_recommend_" .. acc.id, nil) end
     if was_playing then
       halt(false)
       reset_account_caches()
@@ -2486,6 +2729,7 @@ function music(req)
     if was_playing or state.playback_account_id == "" then
       local def = default_account()
       state.playback_account_id = def and def.id or ""
+      load_blocked()
       cfg.token = def and def.token or ""
     end
     cfg.account = nil
@@ -2502,6 +2746,10 @@ function music(req)
     })
   elseif op == "account_clear" then
     halt(false)
+    if jarvis.store then
+      for _, acc in ipairs(state.accounts) do jarvis.store.set("dont_recommend_" .. acc.id, nil) end
+    end
+    state.blocked = { artists = {}, tracks = {} }
     state.accounts = {}
     state.default_account_id = ""
     state.playback_account_id = ""
@@ -2772,6 +3020,131 @@ function music(req)
       if ok_next then next_tr = tr end
     end
     return ok_reply({ id = id, disliked = true, next = next_tr })
+  elseif op == "dont_recommend" then
+    check_recommendation_target(args)
+    if trim(args.id) ~= "" and (not is_active() or trim(args.id) ~= state.track.ID) then
+      error("Трек уже сменился")
+    end
+    local kind = args.kind
+    local should_skip = args.skip ~= false
+    local was_playing = is_playing()
+    local played_s = state.pos or 0
+    if kind == "track" then
+      if #state.blocked.tracks >= 500 then error("Список исключённых треков заполнен") end
+      local title = trim(args.name)
+      local is_current = is_active() and state.track.ID ~= "" and (title == "" or norm(title) == norm(state.track.Title))
+      local id, author = "", ""
+      if is_current then
+        id, title, author = state.track.ID, state.track.Title, state.track.Author
+        if not id:match("^%d+$") then error("Неверный идентификатор трека") end
+        api_dislike_track(id, played_s)
+      elseif norm(title) == "" then
+        error("Нет активного трека")
+      end
+      add_blocked_track(id, title, author)
+      purge_blocked_from_related()
+      local next_tr = nil
+      if is_current and was_playing and should_skip then
+        next_tr = skip_excluded()
+      end
+      return ok_reply({ kind = "track", id = id, title = title, author = author, next = next_tr })
+    else
+      local explicit_name = trim(args.name)
+      local resolved = {}
+      if explicit_name ~= "" then
+        local found = api_search_artist(explicit_name)
+        if not found then error("Нет однозначного совпадения. Уточните имя исполнителя.") end
+        resolved[1] = found
+      else
+        if not is_active() then error("Нет активного трека") end
+        local source_artists = state.track.Artists
+        if type(source_artists) == "table" then
+          for _, a in ipairs(source_artists) do
+            if type(a) == "table" then
+              local aid = value_id_str(a.ID or a.id)
+              local aname = trim(a.Name or a.name)
+              if aid ~= "" or aname ~= "" then
+                resolved[#resolved + 1] = { ID = aid, Name = aname }
+              end
+            end
+          end
+        end
+        local has_id = false
+        for _, a in ipairs(resolved) do
+          if a.ID ~= "" then has_id = true break end
+        end
+        local target_id = trim(args.id) ~= "" and trim(args.id) or state.track.ID
+        if not has_id and target_id ~= "" then
+          local ok_tr, fresh = pcall(api_track_by_id, target_id)
+          if ok_tr and type(fresh) == "table" and type(fresh.Artists) == "table" and #fresh.Artists > 0 then
+            resolved = fresh.Artists
+          end
+        end
+        if #resolved == 0 then
+          local author = state.track.Author
+          if author ~= "" then
+            resolved[#resolved + 1] = { ID = "", Name = author }
+          end
+        end
+      end
+      if #resolved == 0 then error("У трека нет исполнителя") end
+      if #state.blocked.artists + #resolved > 300 then error("Список исключённых исполнителей заполнен") end
+      local ids = {}
+      local names = {}
+      for _, a in ipairs(resolved) do
+        if trim(a.ID) ~= "" and a.ID:match("^%d+$") then ids[#ids + 1] = a.ID end
+        if trim(a.Name) ~= "" then names[#names + 1] = a.Name end
+      end
+      if #ids > 0 then
+        api_dislike_artists(ids, false)
+      end
+      local matches_current = is_active() and state.track.ID ~= "" and (function()
+        local cur_artists = type(state.track.Artists) == "table" and state.track.Artists or {}
+        for _, a in ipairs(resolved) do
+          local anorm = norm(a.Name)
+          for _, ca in ipairs(cur_artists) do
+            if (a.ID ~= "" and trim(ca.ID) == a.ID)
+              or ((a.ID == "" or trim(ca.ID) == "") and anorm ~= "" and norm(ca.Name) == anorm) then
+              return true
+            end
+          end
+          if #cur_artists == 0 and anorm ~= "" and norm(state.track.Author) == anorm then
+            return true
+          end
+        end
+        return false
+      end)()
+      if matches_current and state.wave_mode then
+        api_wave_feedback(state.wave_batch_id, "dislike", state.track.ID, math.floor(played_s))
+      end
+      add_blocked_artists(resolved)
+      purge_blocked_from_related()
+      local next_tr = nil
+      if matches_current and was_playing and should_skip then
+        next_tr = skip_excluded()
+      end
+      return ok_reply({
+        kind = "artist",
+        artists = arr(resolved),
+        name = table.concat(names, ", "),
+        next = next_tr,
+      })
+    end
+  elseif op == "allow_recommend" then
+    check_recommendation_target(args)
+    local name = trim(args.name)
+    if name == "" then name = trim(args.title) end
+    local list, index = find_blocked_item(args.kind, trim(args.id), name)
+    local id = trim(list[index].id)
+    -- Сначала подтверждение сервиса. При ошибке кнопка «Вернуть» останется доступной.
+    if id ~= "" then
+      if not id:match("^%d+$") then error("Неверный идентификатор исключения") end
+      if args.kind == "track" then api_dislike_track_remove(id)
+      else api_dislike_artists({ id }, true) end
+    end
+    table.remove(list, index)
+    save_blocked()
+    return ok_reply({ ok = true })
   elseif op == "radio" then
     local on = args.on
     if on == nil then on = not state.radio end
